@@ -698,7 +698,7 @@
     </div>
     <div class="info-block">
       <h4><i class="ph-clock-bold"></i> Horário</h4>
-      <ul>
+      <ul id="info-hours">
         <li><span>Segunda a quinta</span><strong>9h30 às 22h30</strong></li>
         <li><span>Sexta e sábado</span><strong>9h30 à meia-noite</strong></li>
         <li><span>Domingo</span><strong>12h às 22h</strong></li>
@@ -1232,6 +1232,8 @@ function startStoreSettingsListener() {
   onSnapshot(doc(db, 'settings', 'store'), (snap) => {
     const data = snap.exists() ? snap.data() : {};
     storeOverride = data.mode || 'auto';
+    storeHours = data.hours || DEFAULT_HOURS;
+    renderHoursList();
     const rate = Number(data.creditFeeRate);
     state.creditFeeRate = Number.isFinite(rate) && rate >= 0 ? rate : DEFAULT_CREDIT_FEE;
     renderCreditFeeLabels();
@@ -1348,28 +1350,43 @@ const state = {
 
 /* ─────────────────────────────────────────────────────────
    STATUS DA LOJA — aberta/fechada conforme o horário
-   Seg–Qui 9h30–22h30 · Sex–Sáb 9h30–00h · Dom 12h–22h
+   O horário vem do painel (settings/store → hours); este é o padrão até ele salvar.
 ───────────────────────────────────────────────────────── */
-const BUSINESS_HOURS = {
-  0: [12 * 60, 22 * 60],          // Domingo — 12:00 às 22:00
-  1: [9 * 60 + 30, 22 * 60 + 30], // Segunda — 9:30 às 22:30
-  2: [9 * 60 + 30, 22 * 60 + 30], // Terça — 9:30 às 22:30
-  3: [9 * 60 + 30, 22 * 60 + 30], // Quarta — 9:30 às 22:30
-  4: [9 * 60 + 30, 22 * 60 + 30], // Quinta — 9:30 às 22:30
-  5: [9 * 60 + 30, 24 * 60],      // Sexta — 9:30 até 00:00
-  6: [9 * 60 + 30, 24 * 60],      // Sábado — 9:30 até 00:00
+const DEFAULT_HOURS = {
+  0: { open: '12:00', close: '22:00' },
+  1: { open: '09:30', close: '22:30' },
+  2: { open: '09:30', close: '22:30' },
+  3: { open: '09:30', close: '22:30' },
+  4: { open: '09:30', close: '22:30' },
+  5: { open: '09:30', close: '00:00' },
+  6: { open: '09:30', close: '00:00' },
 };
+let storeHours = DEFAULT_HOURS;
 const WEEKDAY_NAMES = ['domingo', 'segunda', 'terça', 'quarta', 'quinta', 'sexta', 'sábado'];
 
+const toMin = t => { const [h, m] = String(t).split(':').map(Number); return h * 60 + m; };
+
+// Faixa do dia em minutos (null = fechado). Fechar num horário menor ou igual
+// ao de abrir quer dizer que fecha depois da meia-noite.
+function dayRange(day) {
+  const h = storeHours[day];
+  if (!h || !/^\d\d:\d\d$/.test(h.open) || !/^\d\d:\d\d$/.test(h.close)) return null;
+  const o = toMin(h.open);
+  let c = toMin(h.close);
+  if (c <= o) c += 24 * 60;
+  return [o, c];
+}
+
 function fmtHM(mins) {
-  if (mins >= 24 * 60) return 'meia-noite';
+  if (mins === 24 * 60) return 'meia-noite';
+  mins %= 24 * 60;
   const h = Math.floor(mins / 60), m = mins % 60;
   return m === 0 ? `${h}h` : `${h}h${String(m).padStart(2, '0')}`;
 }
 
 let storeOverride = 'auto';
 
-function getStoreStatus() {
+function getStoreStatus(now = new Date()) {
   if (storeOverride === 'open') {
     return { isOpen: true, label: 'Aberto agora', shortLabel: 'Loja aberta agora.' };
   }
@@ -1377,26 +1394,45 @@ function getStoreStatus() {
     return { isOpen: false, label: 'Fechado agora', shortLabel: 'Loja fechada agora. Volta em breve.' };
   }
 
-  const now = new Date();
   const nowMinutes = now.getHours() * 60 + now.getMinutes();
-  const [openM, closeM] = BUSINESS_HOURS[now.getDay()];
+  const today = now.getDay();
+  const openUntil = c => ({ isOpen: true, label: `Aberto até ${fmtHM(c)}`, shortLabel: 'Loja aberta agora.' });
 
-  if (nowMinutes >= openM && nowMinutes < closeM) {
-    const until = closeM >= 24 * 60 ? 'até meia-noite' : `até ${fmtHM(closeM)}`;
-    return { isOpen: true, label: `Aberto ${until}`, shortLabel: 'Loja aberta agora.' };
-  }
+  // Ainda no expediente de ontem que passou da meia-noite
+  const y = dayRange((today + 6) % 7);
+  if (y && nowMinutes < y[1] - 24 * 60) return openUntil(y[1]);
+
+  const t = dayRange(today);
+  if (t && nowMinutes >= t[0] && nowMinutes < t[1]) return openUntil(t[1]);
 
   for (let i = 0; i < 8; i++) {
-    const day = (now.getDay() + i) % 7;
-    const [oM] = BUSINESS_HOURS[day];
-    if (i === 0 && nowMinutes < oM) {
-      return { isOpen: false, label: `Fechado · abre hoje às ${fmtHM(oM)}`, shortLabel: `Loja fechada agora. Abre hoje às ${fmtHM(oM)}.` };
-    }
-    if (i > 0) {
-      const dayLabel = i === 1 ? 'amanhã' : WEEKDAY_NAMES[day];
-      return { isOpen: false, label: `Fechado · abre ${dayLabel} às ${fmtHM(oM)}`, shortLabel: `Loja fechada agora. Abre ${dayLabel} às ${fmtHM(oM)}.` };
-    }
+    const day = (today + i) % 7;
+    const r = dayRange(day);
+    if (!r || (i === 0 && nowMinutes >= r[0])) continue;
+    const dayLabel = i === 0 ? 'hoje' : i === 1 ? 'amanhã' : WEEKDAY_NAMES[day];
+    return { isOpen: false, label: `Fechado · abre ${dayLabel} às ${fmtHM(r[0])}`, shortLabel: `Loja fechada agora. Abre ${dayLabel} às ${fmtHM(r[0])}.` };
   }
+  return { isOpen: false, label: 'Fechado agora', shortLabel: 'Loja fechada agora. Volta em breve.' };
+}
+
+// Lista do "Mais informações", juntando dias seguidos com o mesmo horário
+function renderHoursList() {
+  const label = d => {
+    const r = dayRange(d);
+    if (!r) return 'Fechado';
+    return r[1] === 24 * 60 ? `${fmtHM(r[0])} à meia-noite` : `${fmtHM(r[0])} às ${fmtHM(r[1])}`;
+  };
+  const cap = s => s.charAt(0).toUpperCase() + s.slice(1);
+  const groups = [];
+  [1, 2, 3, 4, 5, 6, 0].forEach(d => {
+    const l = label(d), g = groups[groups.length - 1];
+    if (g && g.l === l) g.days.push(d); else groups.push({ l, days: [d] });
+  });
+  $('info-hours').innerHTML = groups.map(({ l, days }) => {
+    const a = cap(WEEKDAY_NAMES[days[0]]), b = WEEKDAY_NAMES[days[days.length - 1]];
+    const name = days.length === 1 ? a : `${a} ${days.length === 2 ? 'e' : 'a'} ${b}`;
+    return `<li><span>${name}</span><strong>${l}</strong></li>`;
+  }).join('');
 }
 
 function updateStoreStatus() {

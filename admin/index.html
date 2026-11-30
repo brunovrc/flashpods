@@ -137,6 +137,13 @@ main { max-width: 760px; margin: 0 auto; padding: 18px 16px 100px; }
 #store-toggle-btn.btn-close-store:hover { background: #A32F2F; }
 #store-auto-btn { margin-top: 8px; }
 
+.hours-row { display: grid; grid-template-columns: 92px 1fr auto 1fr; align-items: center; gap: 6px; padding: 6px 0; border-bottom: 1px solid var(--border); }
+.hours-row:last-child { border-bottom: 0; margin-bottom: 12px; }
+.hours-day { display: flex; align-items: center; gap: 8px; font-size: 14px; font-weight: 600; cursor: pointer; }
+.hours-day input { width: 20px; height: 20px; padding: 0; accent-color: var(--blue); flex-shrink: 0; }
+.hours-row input[type="time"] { padding: 8px 4px 8px 8px; min-width: 0; }
+.hours-row input[type="time"]:disabled { opacity: .35; }
+.hours-row > span { font-size: 13px; color: var(--muted); }
 .inline-form { display: flex; gap: 8px; }
 .inline-form .input-suffix { position: relative; flex: 1; }
 .inline-form .input-suffix input { padding-right: 34px; }
@@ -356,6 +363,19 @@ main { max-width: 760px; margin: 0 auto; padding: 18px 16px 100px; }
       <button type="button" class="btn btn-ghost btn-full hidden" id="store-auto-btn">
         <i class="ph-arrow-counter-clockwise-bold"></i> Voltar pro horário automático
       </button>
+    </div>
+
+    <div class="card">
+      <div class="card-head" style="margin-bottom:12px">
+        <div>
+          <h2>Horário de atendimento</h2>
+          <p class="sub">O site abre e fecha sozinho nesses horários. Pra fechar depois da meia-noite, coloque 00:00, 01:00, 02:00.</p>
+        </div>
+      </div>
+      <form id="hours-form">
+        <div id="hours-rows"></div>
+        <button type="submit" class="btn btn-outline btn-full" id="hours-save">Salvar horário</button>
+      </form>
     </div>
 
     <div class="card">
@@ -796,7 +816,10 @@ function startListeners() {
     onSnapshot(doc(db, 'settings', 'store'), (snap) => {
       const data = snap.exists() ? snap.data() : {};
       storeMode = data.mode || 'auto';
+      storeHours = data.hours || DEFAULT_HOURS;
       renderStoreStatus();
+      // Não apaga o que o dono está digitando quando chega atualização
+      if (!$('hours-form').contains(document.activeElement)) renderHoursForm();
       if (document.activeElement !== $('fee-rate')) {
         const rate = Number(data.creditFeeRate);
         $('fee-rate').value = Number.isFinite(rate) && data.creditFeeRate != null ? rate : DEFAULT_CREDIT_FEE;
@@ -819,21 +842,36 @@ function startListeners() {
 
 /* ─────────────────────────────────────────────────────────
    STATUS DA LOJA — automático + override manual
-   Seg–Qui 9h30–22h30 · Sex–Sáb 9h30–00h · Dom 12h–22h
+   Mesma regra de horário do site (index.html): mudou lá, muda aqui também.
 ───────────────────────────────────────────────────────── */
-const BUSINESS_HOURS = {
-  0: [12 * 60, 22 * 60],
-  1: [9 * 60 + 30, 22 * 60 + 30],
-  2: [9 * 60 + 30, 22 * 60 + 30],
-  3: [9 * 60 + 30, 22 * 60 + 30],
-  4: [9 * 60 + 30, 22 * 60 + 30],
-  5: [9 * 60 + 30, 24 * 60],
-  6: [9 * 60 + 30, 24 * 60],
+const DEFAULT_HOURS = {
+  0: { open: '12:00', close: '22:00' },
+  1: { open: '09:30', close: '22:30' },
+  2: { open: '09:30', close: '22:30' },
+  3: { open: '09:30', close: '22:30' },
+  4: { open: '09:30', close: '22:30' },
+  5: { open: '09:30', close: '00:00' },
+  6: { open: '09:30', close: '00:00' },
 };
+let storeHours = DEFAULT_HOURS;
 const WEEKDAY_NAMES_FULL = ['domingo', 'segunda', 'terça', 'quarta', 'quinta', 'sexta', 'sábado'];
 
+const toMin = t => { const [h, m] = String(t).split(':').map(Number); return h * 60 + m; };
+
+// Faixa do dia em minutos (null = fechado). Fechar num horário menor ou igual
+// ao de abrir quer dizer que fecha depois da meia-noite.
+function dayRange(day) {
+  const h = storeHours[day];
+  if (!h || !/^\d\d:\d\d$/.test(h.open) || !/^\d\d:\d\d$/.test(h.close)) return null;
+  const o = toMin(h.open);
+  let c = toMin(h.close);
+  if (c <= o) c += 24 * 60;
+  return [o, c];
+}
+
 function fmtHM(mins) {
-  if (mins >= 24 * 60) return 'meia-noite';
+  if (mins === 24 * 60) return 'meia-noite';
+  mins %= 24 * 60;
   const h = Math.floor(mins / 60), m = mins % 60;
   return m === 0 ? `${h}h` : `${h}h${String(m).padStart(2, '0')}`;
 }
@@ -841,15 +879,19 @@ function fmtHM(mins) {
 function isAutoOpenNow() {
   const now = new Date();
   const nowMinutes = now.getHours() * 60 + now.getMinutes();
-  const [openM, closeM] = BUSINESS_HOURS[now.getDay()];
-  return nowMinutes >= openM && nowMinutes < closeM;
+  const y = dayRange((now.getDay() + 6) % 7);
+  if (y && nowMinutes < y[1] - 24 * 60) return true;
+  const t = dayRange(now.getDay());
+  return !!t && nowMinutes >= t[0] && nowMinutes < t[1];
 }
 
 let storeMode = 'auto';
 
 function renderStoreStatus() {
   const today = new Date().getDay();
-  $('store-auto-info').textContent = `Horário automático hoje (${WEEKDAY_NAMES_FULL[today]}): ${fmtHM(BUSINESS_HOURS[today][0])} às ${fmtHM(BUSINESS_HOURS[today][1])}`;
+  const r = dayRange(today);
+  $('store-auto-info').textContent = `Horário automático hoje (${WEEKDAY_NAMES_FULL[today]}): ` +
+    (r ? `${fmtHM(r[0])} às ${fmtHM(r[1])}` : 'fechado');
 
   const isOpen = storeMode === 'open' || (storeMode === 'auto' && isAutoOpenNow());
   const pill = $('store-status-pill');
@@ -880,6 +922,59 @@ $('store-toggle-btn').addEventListener('click', () => {
 });
 $('store-auto-btn').addEventListener('click', () => setStoreMode('auto'));
 setInterval(renderStoreStatus, 60000);
+
+/* ─────────────────────────────────────────────────────────
+   HORÁRIO DE ATENDIMENTO — settings/store → hours
+   { "0": { open: "12:00", close: "22:00" }, "1": null (fechado), ... }
+───────────────────────────────────────────────────────── */
+const WEEK_ORDER = [1, 2, 3, 4, 5, 6, 0];
+
+function renderHoursForm() {
+  $('hours-rows').innerHTML = WEEK_ORDER.map(d => {
+    const h = storeHours[d];
+    const on = !!dayRange(d);
+    const name = WEEKDAY_NAMES_FULL[d].charAt(0).toUpperCase() + WEEKDAY_NAMES_FULL[d].slice(1);
+    return `
+      <div class="hours-row" data-day="${d}">
+        <label class="hours-day"><input type="checkbox" class="h-on" ${on ? 'checked' : ''}> ${name}</label>
+        <input type="time" class="h-open" value="${on ? h.open : ''}" aria-label="${name}: abre" ${on ? '' : 'disabled'}>
+        <span>às</span>
+        <input type="time" class="h-close" value="${on ? h.close : ''}" aria-label="${name}: fecha" ${on ? '' : 'disabled'}>
+      </div>`;
+  }).join('');
+}
+
+$('hours-rows').addEventListener('change', (e) => {
+  if (!e.target.classList.contains('h-on')) return;
+  const row = e.target.closest('.hours-row');
+  row.querySelectorAll('input[type="time"]').forEach(i => { i.disabled = !e.target.checked; });
+  if (e.target.checked && !row.querySelector('.h-open').value) row.querySelector('.h-open').focus();
+});
+
+$('hours-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const hours = {};
+  for (const row of $('hours-rows').querySelectorAll('.hours-row')) {
+    const d = row.dataset.day;
+    const name = WEEKDAY_NAMES_FULL[d];
+    if (!row.querySelector('.h-on').checked) { hours[d] = null; continue; }
+    const open = row.querySelector('.h-open').value;
+    const close = row.querySelector('.h-close').value;
+    if (!open || !close) return showToast(`Preencha a abertura e o fechamento de ${name}.`, true);
+    if (open === close) return showToast(`Abertura e fechamento de ${name} estão iguais.`, true);
+    hours[d] = { open, close };
+  }
+  setBusy('hours-save', true, 'Salvando…');
+  try {
+    await setDoc(doc(db, 'settings', 'store'), { hours, updatedAt: serverTimestamp() }, { merge: true });
+    document.activeElement.blur();
+    showToast('Horário salvo. O site já está usando.');
+  } catch (err) {
+    showToast('Erro ao salvar o horário: ' + err.message, true);
+  } finally {
+    setBusy('hours-save', false);
+  }
+});
 
 /* ─────────────────────────────────────────────────────────
    TAXA DO CRÉDITO
